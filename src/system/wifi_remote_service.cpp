@@ -15,6 +15,8 @@
 #include "ui/screens/player_home.h"
 #include "ui/screens/library_view.h"
 #include "screen_lock_simple.h"
+#include "sleep_service.h"
+#include "device_settings.h"
 #include "player_state.h"
 #include "video_app.h"
 #include "visual_music_app.h"
@@ -256,6 +258,49 @@ static bool status_semantic_changed(const uint8_t *current, const uint8_t *last)
         memcmp(&current[14], &last[14], 6U) != 0;
 }
 
+// DeviceAudioOutputMode 与 AudioOutputMode 枚举顺序不同，必须显式映射。
+static AudioOutputMode audio_mode_from_device(DeviceAudioOutputMode mode)
+{
+    switch (mode) {
+        case DeviceAudioOutputMode::HighImpedanceHeadphones:
+            return AudioOutputMode::HighImpedanceHeadphones;
+        case DeviceAudioOutputMode::LineOut:
+            return AudioOutputMode::LineOut;
+        case DeviceAudioOutputMode::NormalHeadphones:
+        default:
+            return AudioOutputMode::NormalHeadphones;
+    }
+}
+
+// 远程设置屏幕亮度：持久化 + 立即应用（screen_lock 内部仅置 pending，线程安全）。
+static bool remote_set_brightness(uint8_t level)
+{
+    if (level < 5U || level > 100U) return false;
+    const esp_err_t persist = device_settings_set_brightness_level(level);
+    if (persist == ESP_OK) (void)screen_lock_simple_set_normal_brightness(level);
+    return persist == ESP_OK;
+}
+
+// 远程设置音频输出模式：先切硬件，成功后持久化；持久化失败回滚硬件，保证三者一致。
+static bool remote_set_audio_output_mode(uint8_t raw)
+{
+    if (raw > static_cast<uint8_t>(DeviceAudioOutputMode::HighImpedanceHeadphones)) return false;
+    const DeviceAudioOutputMode requested = static_cast<DeviceAudioOutputMode>(raw);
+    DeviceSettingsSnapshot before = {};
+    (void)device_settings_get_snapshot(&before);
+    if (before.audio_output_mode == requested) return true;
+
+    const bool audio_ok = audio_service_set_output_mode(audio_mode_from_device(requested), true);
+    esp_err_t persist_ret = ESP_FAIL;
+    if (audio_ok) {
+        persist_ret = device_settings_set_audio_output_mode(requested);
+        if (persist_ret != ESP_OK) {
+            (void)audio_service_set_output_mode(audio_mode_from_device(before.audio_output_mode), true);
+        }
+    }
+    return audio_ok && persist_ret == ESP_OK;
+}
+
 static bool execute_command(const uint8_t *payload, size_t size)
 {
     if (payload == nullptr || size == 0U) return false;
@@ -295,6 +340,9 @@ static bool execute_command(const uint8_t *payload, size_t size)
             player_home_remote_request_cover_shift(payload[1]);
         case 0x17U: return size == 2U && payload[1] <= 2U && music_remote_ui_available() &&
             player_home_remote_request_spectrum_style(payload[1]);
+        case 0x19U: return size == 2U && sleep_service_set_timer_minutes(payload[1]); // 睡眠关机定时
+        case 0x1AU: return size == 2U && remote_set_brightness(payload[1]);           // 屏幕亮度
+        case 0x1BU: return size == 2U && remote_set_audio_output_mode(payload[1]);    // 音频输出模式
         default: return false;
     }
 }
@@ -469,6 +517,12 @@ static void service_task(void *)
     bool ui_status_sent = false;
     uint8_t last_visual_status[4] = {};
     bool visual_status_sent = false;
+    uint8_t last_sleep_status[3] = {};
+    bool sleep_status_sent = false;
+    uint8_t last_brightness_status[3] = {};
+    bool brightness_status_sent = false;
+    uint8_t last_output_mode_status[3] = {};
+    bool output_mode_status_sent = false;
     uint8_t rx_buffer[128] = {};
     size_t rx_size = 0U;
     bool idle_library_reset = false;
@@ -532,6 +586,9 @@ static void service_task(void *)
                 seek_status_sent = false;
                 ui_status_sent = false;
                 visual_status_sent = false;
+                sleep_status_sent = false;
+                brightness_status_sent = false;
+                output_mode_status_sent = false;
                 char peer_text[16] = {};
                 inet_ntoa_r(peer.sin_addr, peer_text, sizeof(peer_text));
                 ESP_LOGI(TAG, "手机Wi-Fi遥控已连接：%s", peer_text);
@@ -602,9 +659,29 @@ static void service_task(void *)
                 build_remote_ui_status(ui_status);
                 const uint8_t visual_status[4] = {
                     0x04U, kProtocolVersion, 0x03U, player_home_remote_get_spectrum_style()};
+                const uint8_t sleep_status[3] = {
+                    0x08U, kProtocolVersion, sleep_service_get_timer_minutes()};
+                DeviceSettingsSnapshot dev_snap = {};
+                const bool have_dev_snap = device_settings_get_snapshot(&dev_snap);
+                uint8_t brightness_level = 0U;
+                uint8_t output_mode_raw = 0U;
+                if (have_dev_snap) {
+                    brightness_level = dev_snap.brightness_level;
+                    output_mode_raw = static_cast<uint8_t>(dev_snap.audio_output_mode);
+                }
+                const uint8_t brightness_status[3] = {
+                    0x09U, kProtocolVersion, brightness_level};
+                const uint8_t output_mode_status[3] = {
+                    0x0AU, kProtocolVersion, output_mode_raw};
                 const bool ui_changed = !ui_status_sent || memcmp(ui_status, last_ui_status, sizeof(ui_status)) != 0;
                 const bool visual_changed = !visual_status_sent || memcmp(visual_status, last_visual_status, sizeof(visual_status)) != 0;
-                const bool send_status = ui_changed || visual_changed || !status_sent ||
+                const bool sleep_changed = !sleep_status_sent || memcmp(sleep_status, last_sleep_status, sizeof(sleep_status)) != 0;
+                const bool brightness_changed = !brightness_status_sent ||
+                    memcmp(brightness_status, last_brightness_status, sizeof(brightness_status)) != 0;
+                const bool output_mode_changed = !output_mode_status_sent ||
+                    memcmp(output_mode_status, last_output_mode_status, sizeof(output_mode_status)) != 0;
+                const bool send_status = ui_changed || visual_changed || sleep_changed ||
+                    brightness_changed || output_mode_changed || !status_sent ||
                     status_due == 0 || static_cast<int32_t>(now - status_due) >= 0 ||
                     status_semantic_changed(status, last_status) ||
                     !seek_status_sent || memcmp(seek_status, last_seek_status, sizeof(seek_status)) != 0;
@@ -640,6 +717,45 @@ static void service_task(void *)
                         memcpy(last_visual_status, visual_status,
                                sizeof(visual_status));
                         visual_status_sent = true;
+                    }
+                    if (!sleep_status_sent ||
+                        memcmp(sleep_status, last_sleep_status,
+                               sizeof(sleep_status)) != 0) {
+                        if (!send_frame(g_client_fd, sleep_status,
+                                        sizeof(sleep_status))) {
+                            close_fd(g_client_fd);
+                            rx_size = 0U;
+                            continue;
+                        }
+                        memcpy(last_sleep_status, sleep_status,
+                               sizeof(sleep_status));
+                        sleep_status_sent = true;
+                    }
+                    if (!brightness_status_sent ||
+                        memcmp(brightness_status, last_brightness_status,
+                               sizeof(brightness_status)) != 0) {
+                        if (!send_frame(g_client_fd, brightness_status,
+                                        sizeof(brightness_status))) {
+                            close_fd(g_client_fd);
+                            rx_size = 0U;
+                            continue;
+                        }
+                        memcpy(last_brightness_status, brightness_status,
+                               sizeof(brightness_status));
+                        brightness_status_sent = true;
+                    }
+                    if (!output_mode_status_sent ||
+                        memcmp(output_mode_status, last_output_mode_status,
+                               sizeof(output_mode_status)) != 0) {
+                        if (!send_frame(g_client_fd, output_mode_status,
+                                        sizeof(output_mode_status))) {
+                            close_fd(g_client_fd);
+                            rx_size = 0U;
+                            continue;
+                        }
+                        memcpy(last_output_mode_status, output_mode_status,
+                               sizeof(output_mode_status));
+                        output_mode_status_sent = true;
                     }
                     if (!seek_status_sent || memcmp(seek_status, last_seek_status, sizeof(seek_status)) != 0) {
                         if (!send_frame(g_client_fd, seek_status, sizeof(seek_status))) {
