@@ -39,6 +39,7 @@ enum class SettingsDetailIcon : uint8_t {
     NasPair,
     Battery,
     UiFont,
+    Sleep,
     Count,
 };
 

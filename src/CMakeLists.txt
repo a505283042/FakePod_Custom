@@ -40,6 +40,7 @@ idf_component_register(
         "system/power_service.cpp"
         "system/gpio0_service.cpp"
         "system/screen_lock_simple.cpp"
+        "system/sleep_service.cpp"
 
         "text/text_encoding.cpp"
 

@@ -40,6 +40,7 @@
 #include "video_probe.h"
 #include "visual_music_nsf.h"
 #include "screen_lock_simple.h"
+#include "sleep_service.h"
 #include "settings_menu_icons.h"
 #include "ui/screens/cassette_view.h"
 #include "ui/screens/library_view.h"
@@ -349,7 +350,7 @@ static uint16_t detail_row_count_for_page(SettingsPage page)
         case SettingsPage::Applications: return 5U;
         case SettingsPage::MusicPlayer: return 5U;
         case SettingsPage::ElectronicFlow: return 1U;
-        case SettingsPage::System: return 6U;
+        case SettingsPage::System: return 7U;
         case SettingsPage::About: return 6U;
         case SettingsPage::Main:
         default:
@@ -947,6 +948,44 @@ static void auto_screen_off_click_cb(lv_event_t *event)
         return;
     }
     screen_lock_simple_configure_auto_off(next, settings.aod_enabled);
+    g_pending_page = SettingsPage::System;
+    lv_async_call(show_page_async, nullptr);
+}
+
+static const char *sleep_timer_name(uint8_t minutes)
+{
+    switch (minutes) {
+        case 0U:   return "关闭";
+        case 30U:  return "30分钟";
+        case 60U:  return "60分钟";
+        case 90U:  return "90分钟";
+        case 120U: return "120分钟";
+        default:   return "自定义";
+    }
+}
+
+static uint8_t next_sleep_timer_minutes(uint8_t current)
+{
+    switch (current) {
+        case 0U:   return 30U;
+        case 30U:  return 60U;
+        case 60U:  return 90U;
+        case 90U:  return 120U;
+        case 120U:
+        default:   return 0U;
+    }
+}
+
+static void sleep_timer_click_cb(lv_event_t *event)
+{
+    if (!click_is_valid(event) || g_page != SettingsPage::System) return;
+
+    const uint8_t next = next_sleep_timer_minutes(sleep_service_get_timer_minutes());
+    if (!sleep_service_set_timer_minutes(next)) {
+        ESP_LOGE(TAG, "设置睡眠关机失败：非法档位 %u", next);
+        return;
+    }
+    ESP_LOGI(TAG, "睡眠关机切换：%s", sleep_timer_name(next));
     g_pending_page = SettingsPage::System;
     lv_async_call(show_page_async, nullptr);
 }
@@ -2507,12 +2546,18 @@ static void create_system_page(const DeviceSettingsSnapshot &settings)
         aod_enabled_click_cb);
     add_clickable_detail_row(
         4,
+        "睡眠关机",
+        sleep_timer_name(sleep_service_get_timer_minutes()),
+        SettingsDetailIcon::Sleep,
+        sleep_timer_click_cb);
+    add_clickable_detail_row(
+        5,
         "辅助键模式",
         device_settings_aux_key_mode_name(settings.aux_key_mode),
         SettingsDetailIcon::AuxKey,
         aux_key_mode_click_cb);
     add_clickable_detail_row(
-        5,
+        6,
         "界面字体(重启)",
         font_name,
         SettingsDetailIcon::UiFont,

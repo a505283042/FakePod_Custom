@@ -9,6 +9,7 @@
 
 #include "board_pins.h"
 #include "screen_lock_simple.h"
+#include "sleep_service.h"
 #include "player/player_control.h"
 #include "app/app_manager.h"
 #include "app/video_app.h"
@@ -166,6 +167,7 @@ void gpio0_service_update()
         g_press_started_tick = now;
         g_long_fired = false;
         screen_lock_simple_notify_user_activity();
+        sleep_service_notify_user_activity();
         ESP_LOGI(TAG, "GPIO0 按下：短按按设置执行音量-/下一曲；≥400ms保持现有长按档位");
         return;
     }

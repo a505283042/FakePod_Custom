@@ -17,6 +17,7 @@
 #include "power_service.h"
 #include "gpio0_service.h"
 #include "screen_lock_simple.h"
+#include "sleep_service.h"
 #include "player_control.h"
 #include "player_state.h"
 #include "media_catalog_v2.h"
@@ -670,6 +671,9 @@ void system_loop_update()
 
     // 自动熄屏只负责从 Normal 进入 AOD/Off；触摸和实体键会重置空闲计时。
     screen_lock_simple_idle_update();
+
+    // 睡眠关机：无操作达到设定分钟数后保存现场并 Deep-sleep，K1 快速点按唤醒。
+    sleep_service_update();
 
     // 屏态渲染心跳：AOD 信息刷新、防烧屏 30s ±1px 抖动。
     screen_lock_simple_render();

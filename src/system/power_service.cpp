@@ -13,6 +13,7 @@
 #include "player/player_control.h"
 #include "device_settings.h"
 #include "screen_lock_simple.h"
+#include "sleep_service.h"
 #include "app/app_manager.h"
 #include "app/video_app.h"
 #include "usb_storage_service.h"
@@ -183,6 +184,7 @@ void power_service_update()
         g_press_started_tick = now;
         g_save_attempted_this_press = false;
         screen_lock_simple_notify_user_activity();
+        sleep_service_notify_user_activity();
         ESP_LOGI(TAG, "电源键按下：GPIO48，开始关机保存计时");
     }
 

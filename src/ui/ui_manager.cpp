@@ -18,6 +18,7 @@
 #include "lvgl.h"
 #include "app_diag_config.h"
 #include "board_pins.h"
+#include "sleep_service.h"
 #include "cst820.h"
 #include "sdcard.h"
 #include "media_library.h"
@@ -967,6 +968,7 @@ static void ui_touch_dispatch_pointer(bool pressed, int16_t x, int16_t y, uint32
 {
     if (pressed) {
         screen_lock_simple_notify_user_activity();
+        sleep_service_notify_user_activity();
     }
     if (library_view_is_visible()) {
         gesture_router_reset();
