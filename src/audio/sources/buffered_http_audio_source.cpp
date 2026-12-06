@@ -29,6 +29,10 @@ static constexpr BaseType_t kTaskCore = 1;
 static constexpr TickType_t kReadWait = pdMS_TO_TICKS(20);
 static constexpr TickType_t kOpenWait = pdMS_TO_TICKS(10000);
 static constexpr TickType_t kStopWarnWait = pdMS_TO_TICKS(1500);
+// 打开阶段偶发瞬态失败（自动切歌瞬间旧连接刚关闭、NAS 端会话尚未释放等）时，
+// 在 open_range 外层整体重试；每次失败都会彻底销毁上一次的 context，峰值内存等同单次打开。
+static constexpr uint32_t kOpenMaxAttempts = 3U;
+static constexpr TickType_t kOpenRetryDelay = pdMS_TO_TICKS(800);
 // R46.0.95：连接/响应头单次上限收紧为 3s；新 transport intent 会在连接检查点取消旧重试。
 // 进入连续音频体后单次 read 仍保持 1s，避免网络阻塞拖住 AudioTask 的恢复/切歌。
 static constexpr int kConnectHeaderTimeoutMs = 3000;
@@ -613,91 +617,113 @@ esp_err_t buffered_http_audio_source_open_range(
     }
     (void)audio_source_close(out_source);
 
-    BufferedHttpContext *context = static_cast<BufferedHttpContext *>(heap_caps_calloc(
-        1, sizeof(BufferedHttpContext), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-    if (context == nullptr) return ESP_ERR_NO_MEM;
-    context->min_buffered_bytes = UINT32_MAX;
-    context->requested_offset = start_offset;
-    context->profile_label = stream_profile.label;
-    context->ring_bytes = stream_profile.ring_bytes;
-    context->start_target_bytes = stream_profile.start_target_bytes;
-    context->abort_fn = abort_fn;
-    context->abort_context = abort_context;
+    esp_err_t last_error = ESP_ERR_TIMEOUT;
+    for (uint32_t attempt = 0U; attempt < kOpenMaxAttempts; ++attempt) {
+        if (attempt > 0U) {
+            // 退避前先确认没有被更新的播放意图取消；瞬态连接失败留给外层重试恢复。
+            if (abort_fn != nullptr && abort_fn(abort_context)) return ESP_ERR_INVALID_STATE;
+            vTaskDelay(kOpenRetryDelay);
+        }
 
-    context->ring_storage = static_cast<uint8_t *>(heap_caps_malloc(
-        context->ring_bytes + 1U, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    context->read_buffer = static_cast<uint8_t *>(heap_caps_malloc(
-        kReadChunkBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    context->url = dup_psram(url);
-    context->username = dup_psram(username != nullptr ? username : "");
-    context->password = dup_psram(password != nullptr ? password : "");
-    if (context->ring_storage == nullptr || context->read_buffer == nullptr || context->url == nullptr ||
-        context->username == nullptr || context->password == nullptr) {
-        destroy_context(context);
-        return ESP_ERR_NO_MEM;
-    }
+        BufferedHttpContext *context = static_cast<BufferedHttpContext *>(heap_caps_calloc(
+            1, sizeof(BufferedHttpContext), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        if (context == nullptr) return ESP_ERR_NO_MEM;
+        context->min_buffered_bytes = UINT32_MAX;
+        context->requested_offset = start_offset;
+        context->profile_label = stream_profile.label;
+        context->ring_bytes = stream_profile.ring_bytes;
+        context->start_target_bytes = stream_profile.start_target_bytes;
+        context->abort_fn = abort_fn;
+        context->abort_context = abort_context;
 
-    context->stream = xStreamBufferCreateStatic(
-        context->ring_bytes + 1U, 1U, context->ring_storage, &context->stream_storage);
-    context->ready = xSemaphoreCreateBinaryStatic(&context->ready_storage);
-    context->done = xSemaphoreCreateBinaryStatic(&context->done_storage);
-    if (context->stream == nullptr || context->ready == nullptr || context->done == nullptr) {
-        destroy_context(context);
-        return ESP_ERR_NO_MEM;
-    }
+        context->ring_storage = static_cast<uint8_t *>(heap_caps_malloc(
+            context->ring_bytes + 1U, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        context->read_buffer = static_cast<uint8_t *>(heap_caps_malloc(
+            kReadChunkBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        context->url = dup_psram(url);
+        context->username = dup_psram(username != nullptr ? username : "");
+        context->password = dup_psram(password != nullptr ? password : "");
+        if (context->ring_storage == nullptr || context->read_buffer == nullptr || context->url == nullptr ||
+            context->username == nullptr || context->password == nullptr) {
+            destroy_context(context);
+            return ESP_ERR_NO_MEM;
+        }
 
-    const BaseType_t created = xTaskCreatePinnedToCore(
-        nas_stream_task,
-        "NasStream",
-        kTaskStackBytes,
-        context,
-        kTaskPriority,
-        &context->task,
-        kTaskCore);
-    if (created != pdPASS) {
-        destroy_context(context);
-        return ESP_ERR_NO_MEM;
-    }
+        context->stream = xStreamBufferCreateStatic(
+            context->ring_bytes + 1U, 1U, context->ring_storage, &context->stream_storage);
+        context->ready = xSemaphoreCreateBinaryStatic(&context->ready_storage);
+        context->done = xSemaphoreCreateBinaryStatic(&context->done_storage);
+        if (context->stream == nullptr || context->ready == nullptr || context->done == nullptr) {
+            destroy_context(context);
+            return ESP_ERR_NO_MEM;
+        }
 
-    if (xSemaphoreTake(context->ready, kOpenWait) != pdTRUE) {
-        ESP_LOGE(TAG, "NAS流启动超时：profile=%s wait=%ums",
-            context->profile_label != nullptr ? context->profile_label : "?", static_cast<unsigned>(kOpenWait * portTICK_PERIOD_MS));
-        destroy_context(context);
-        return ESP_ERR_TIMEOUT;
-    }
+        const BaseType_t created = xTaskCreatePinnedToCore(
+            nas_stream_task,
+            "NasStream",
+            kTaskStackBytes,
+            context,
+            kTaskPriority,
+            &context->task,
+            kTaskCore);
+        if (created != pdPASS) {
+            destroy_context(context);
+            return ESP_ERR_NO_MEM;
+        }
 
-    const size_t primed = xStreamBufferBytesAvailable(context->stream);
-    const size_t minimum = context->eof
-        ? static_cast<size_t>(context->network_bytes)
-        : kReadChunkBytes;
-    if (context->io_error || primed < minimum) {
-        const esp_err_t error = context->io_error && context->io_error_code != ESP_OK
-            ? context->io_error_code : ESP_ERR_TIMEOUT;
-        ESP_LOGE(TAG, "NAS流预取启动失败：profile=%s primed=%uB min=%uB ret=%s",
+        if (xSemaphoreTake(context->ready, kOpenWait) != pdTRUE) {
+            ESP_LOGW(TAG, "NAS流启动超时：profile=%s wait=%ums attempt=%u/%u",
+                context->profile_label != nullptr ? context->profile_label : "?",
+                static_cast<unsigned>(kOpenWait * portTICK_PERIOD_MS),
+                static_cast<unsigned>(attempt + 1U), static_cast<unsigned>(kOpenMaxAttempts));
+            last_error = ESP_ERR_TIMEOUT;
+            destroy_context(context);
+            continue;
+        }
+
+        const size_t primed = xStreamBufferBytesAvailable(context->stream);
+        const size_t minimum = context->eof
+            ? static_cast<size_t>(context->network_bytes)
+            : kReadChunkBytes;
+        if (context->io_error || primed < minimum) {
+            const esp_err_t error = context->io_error && context->io_error_code != ESP_OK
+                ? context->io_error_code : ESP_ERR_TIMEOUT;
+            ESP_LOGW(TAG, "NAS流预取启动失败：profile=%s primed=%uB min=%uB ret=%s attempt=%u/%u",
+                context->profile_label != nullptr ? context->profile_label : "?",
+                static_cast<unsigned>(primed), static_cast<unsigned>(minimum),
+                esp_err_to_name(error),
+                static_cast<unsigned>(attempt + 1U), static_cast<unsigned>(kOpenMaxAttempts));
+            last_error = error;
+            destroy_context(context);
+            continue;
+        }
+
+        context->min_buffered_bytes = static_cast<uint32_t>(primed);
+        out_source->ops = &kOps;
+        out_source->context = context;
+        out_source->capabilities = AUDIO_SOURCE_CAP_READ | AUDIO_SOURCE_CAP_EOF |
+            AUDIO_SOURCE_CAP_STREAMING | AUDIO_SOURCE_CAP_TELL;
+        if (context->response_total_bytes > 0ULL ||
+            (context->requested_offset == 0ULL && context->content_length > 0ULL)) {
+            out_source->capabilities |= AUDIO_SOURCE_CAP_SIZE;
+        }
+        out_source->stats = {};
+        ESP_LOGI(TAG, "NAS流预取就绪：profile=%s primed=%uB ring=%uKB task_stack=%uB priority=%u core=%d",
             context->profile_label != nullptr ? context->profile_label : "?",
-            static_cast<unsigned>(primed), static_cast<unsigned>(minimum), esp_err_to_name(error));
-        destroy_context(context);
-        return error;
+            static_cast<unsigned>(primed),
+            static_cast<unsigned>(context->ring_bytes / 1024U),
+            static_cast<unsigned>(kTaskStackBytes),
+            static_cast<unsigned>(kTaskPriority),
+            static_cast<int>(kTaskCore));
+        if (attempt > 0U) {
+            ESP_LOGW(TAG, "NAS流打开重试成功：profile=%s attempt=%u/%u last_error=%s",
+                context->profile_label != nullptr ? context->profile_label : "?",
+                static_cast<unsigned>(attempt + 1U), static_cast<unsigned>(kOpenMaxAttempts),
+                esp_err_to_name(last_error));
+        }
+        return ESP_OK;
     }
-
-    context->min_buffered_bytes = static_cast<uint32_t>(primed);
-    out_source->ops = &kOps;
-    out_source->context = context;
-    out_source->capabilities = AUDIO_SOURCE_CAP_READ | AUDIO_SOURCE_CAP_EOF |
-        AUDIO_SOURCE_CAP_STREAMING | AUDIO_SOURCE_CAP_TELL;
-    if (context->response_total_bytes > 0ULL ||
-        (context->requested_offset == 0ULL && context->content_length > 0ULL)) {
-        out_source->capabilities |= AUDIO_SOURCE_CAP_SIZE;
-    }
-    out_source->stats = {};
-    ESP_LOGI(TAG, "NAS流预取就绪：profile=%s primed=%uB ring=%uKB task_stack=%uB priority=%u core=%d",
-        context->profile_label != nullptr ? context->profile_label : "?",
-        static_cast<unsigned>(primed),
-        static_cast<unsigned>(context->ring_bytes / 1024U),
-        static_cast<unsigned>(kTaskStackBytes),
-        static_cast<unsigned>(kTaskPriority),
-        static_cast<int>(kTaskCore));
-    return ESP_OK;
+    return last_error;
 }
 
 esp_err_t buffered_http_audio_source_open(
