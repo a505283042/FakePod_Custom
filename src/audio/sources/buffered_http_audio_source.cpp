@@ -62,12 +62,14 @@ static bool resolve_profile(BufferedHttpAudioProfile profile, HttpStreamProfile 
         case BufferedHttpAudioProfile::FlacSeekProbe:
             // Only no-SEEKTABLE Range probes use a smaller startup threshold.
             // Keep the full FLAC ring for continuous playback after replay attach.
-            *out = {"FLAC_SEEK", 384U * 1024U, 128U * 1024U};
+            *out = {"FLAC_SEEK", 768U * 1024U, 128U * 1024U};
             return true;
         case BufferedHttpAudioProfile::Flac:
             // R46.0.98：NAS 在 HTTP 建链前拿不到可靠采样率；所有 FLAC 固定使用高余量档，
             // 避免 96k/24bit 被误分到 192KB ring。只增加 PSRAM，不增加 Internal task stack。
-            *out = {"FLAC", 384U * 1024U, 256U * 1024U};
+            // 环 768KB：实测 socket 存在 0.4–1s 的瞬时停顿，256KB 恢复门槛下有 512KB（约 4.6s）
+            // 抗抖动余量；恢复门槛仍由 nas_rebuffer_policy 封顶 256KB，不随环增大而抬高。
+            *out = {"FLAC", 768U * 1024U, 256U * 1024U};
             return true;
         default:
             return false;
